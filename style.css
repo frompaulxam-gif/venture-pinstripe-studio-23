@@ -82,3 +82,19 @@ figure.failed::after{content:"Tap to open photo"}figure img:not([src]){visibilit
 @media(max-width:790px){.toolbar{flex-wrap:wrap}.copy-actions{gap:10px}.toolbar>.copy-actions{margin-left:auto}}
 @media(max-width:680px){.toolbar{display:flex}.toolbar>.copy-actions{width:100%;margin-top:6px;justify-content:space-between}.kept-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 10px}.results>.subhead{flex-wrap:wrap;gap:10px}.results>.subhead h2{font-size:20px}.kept-file>div{gap:0 9px}.kept-file a{font-size:13px}.kept-file h3{font-size:15px}}
 @media(max-width:410px){.results>.subhead .copy-actions{width:100%;justify-content:space-between}}
+#flats{width:100%;max-width:1200px;margin:20px auto 50px}
+#flats .views{grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+#flats .label span{display:none}
+#flats .label strong{font-size:16px}
+#flats .label button{min-height:40px}
+#flats .controls button{min-height:44px}
+#flats .arrange{margin:-1px 0 12px;font-size:14px;color:var(--muted);line-height:1.4;min-height:2.8em}
+#flats .source a{display:inline-flex;align-items:center;min-height:36px}
+#flats .flat-jumps{margin-left:auto;display:flex;gap:18px}
+#flats .flat-jumps a{display:inline-flex;align-items:center;min-height:40px;font-size:14px}
+@media(max-width:1100px){.toolbar{flex-wrap:wrap}.modes a{padding-inline:10px}}
+@media(max-width:891px){.toolbar .copy-actions{width:100%;justify-content:space-between}.toolbar{display:flex;flex-wrap:wrap}.toolbar .modes{width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));text-align:center}.toolbar .modes a{font-size:13px;padding-inline:1px;white-space:nowrap;min-height:42px}}
+@media(max-width:822px){#flats .views{grid-template-columns:1fr;gap:27px}#flats{max-width:555px}#flats .arrange{min-height:0}#flats .label span{display:inline}.toolbar{margin-top:0}}
+@media(max-width:540px){#flats .sectionHead{justify-content:space-between;gap:3px}#flats .sectionHead h2{font-size:20px}#flats .sectionHead p{width:100%;order:3;margin:0;font-size:13px}#flats{margin-top:10px}#flats .flat-jumps{gap:15px}}
+@media(max-width:385px){.toolbar .modes a{font-size:12px}#flats .label span{display:none}#flats .label strong{font-size:14px}}
+@media(max-width:341px){.toolbar .modes a{font-size:11.5px}#flats .flat-jumps{gap:12px}}

@@ -30,13 +30,22 @@ async function readRemote(){
   await new Promise(done=>setTimeout(done,700*(n+1)))
  }
 }
+function validVotes(s,order){return typeof s==='string'&&s.length===order.length&&/^[KFX-]+$/.test(s)}
 async function read(){
  let db;
  if(local)db=JSON.parse(localStorage.getItem(storage+':submissions')||'{"submissions":[]}');
  else db=await readRemote();
  if(!Array.isArray(db?.submissions))throw Error('Invalid');
  const rows=await Promise.all(db.submissions.map(async v=>local?v:JSON.parse(decode(await openBytes(Uint8Array.from(atob(v),x=>x.charCodeAt(0)),'vote')))));
- if(!rows.every(r=>typeof r?.name==='string'&&r?.ids?.join()==ids.join()&&/^[KFX-]{31}$/.test(r.answers)&&typeof r?.notes==='object'&&r.notes&&Object.values(r.notes).every(v=>typeof v==='string')&&typeof r.overall==='string'&&typeof r.ts==='string'))throw Error('Invalid row');
+ // Only widen a verified legacy row in memory. Writes happen on actual edits only.
+ for(const row of rows){
+  if(!Array.isArray(row?.ids))throw Error('Invalid IDs');
+  if(row.ids.join()!==QC.priorIds.join())continue;
+  if(typeof row.answers!=='string'||!validVotes(row.answers,QC.priorIds))throw Error('Invalid prior votes');
+  if(validVotes(row.votes,QC.priorIds))row.votes=row.votes.padEnd(ids.length,'-');
+  row.answers=row.answers.padEnd(ids.length,'-');row.ids=ids
+ }
+ if(!rows.every(r=>typeof r?.name==='string'&&r?.ids?.join()==ids.join()&&validVotes(r.answers,ids)&&typeof r?.notes==='object'&&r.notes&&Object.values(r.notes).every(v=>typeof v==='string')&&typeof r.overall==='string'&&typeof r.ts==='string'))throw Error('Invalid row');
  return {db,rows}
 }
 
@@ -68,7 +77,7 @@ function studioSync(){
  }
  function fromRow(r){
   if(!r)return {};
-  const votes=/^[KFX-]{31}$/.test(r.votes)?r.votes:r.answers;
+  const votes=validVotes(r.votes,ids)?r.votes:r.answers;
   const f={name:r.name==='Anonymous'?'':r.name,overall:r.overall};
   ids.forEach((id,i)=>{f['v'+id]=votes[i];f['t'+id]=r.notes[id]||''});
   return f
@@ -291,7 +300,7 @@ function enableCopy(content){
  for(const button of document.querySelectorAll('[data-copy]'))button.onclick=async()=>{
   const blocks=content();
   if(!blocks.length){announce('No answers available to copy yet.');return}
-  const text=plainReview(['Venture · Navy Pinstripe · ⭐[23]','Studio and flat lays · 18 December 2026',...blocks].join('\n\n'));
+  const text=plainReview(['Venture · Navy Pinstripe · ⭐[23]','Studio and flat lays · 18 December 2026 · New front flat lays A19–A21',...blocks].join('\n\n'));
   try{await navigator.clipboard.writeText(text);announce('Answers copied.')}
   catch{
    focusReturn=button;toast.hidden=true;field.value=text;
@@ -329,7 +338,7 @@ async function place(img,id){
 const io=new IntersectionObserver(items=>{for(let t of items)if(t.isIntersecting){
  io.unobserve(t.target);if(!t.target.hasAttribute('src'))place(t.target,t.target.dataset.file)
 }},{rootMargin:'550px 0px'});
-function paint(){io.disconnect();for(let img of document.querySelectorAll('img[data-file]'))io.observe(img)}
+function paint(){io.disconnect();for(let img of document.querySelectorAll('img[data-file]')){if(img.closest('#flats'))place(img,img.dataset.file);else io.observe(img)}}
 function wireLinks(){
  for(const a of document.querySelectorAll('a[href="results.html"]'))a.href='results.html'+hash;
  for(const a of document.querySelectorAll('a[href^="index.html"]')){
@@ -350,7 +359,13 @@ async function run(){
  if(!/^[a-f0-9]{64}$/.test(k))return errorScreen('Open the full review link from Apple Notes to see the photos and votes.');
  try{
   key=await crypto.subtle.importKey('raw',Uint8Array.from(k.match(/../g),v=>parseInt(v,16)),'AES-GCM',false,['encrypt','decrypt']);
-  QC=JSON.parse(decode(await file('index')));endpoint=QC.store;ids=QC.ids;
+  const [core,round]=await Promise.all([file('index'),file('flats')]);
+  QC=JSON.parse(decode(core));
+  const flats=JSON.parse(decode(round));
+  QC.priorIds=QC.ids;QC.flatIds=flats.ids;ids=QC.ids=[...QC.priorIds,...QC.flatIds];
+  if(new Set(ids).size!==ids.length)throw Error('Duplicate shot');
+  QC.groups=[...flats.groups,...QC.groups];Object.assign(QC.data,flats.data);Object.assign(QC.assets,flats.assets);
+  endpoint=QC.store;
   if(document.querySelector('#full'))return await photo();
   const out=document.querySelector('#out');
   if(out){out.textContent='Loading answers…';results()}else review();
@@ -391,7 +406,7 @@ function drawSync({doc,text,help,warning}){
  }
  for(const f of ['name','overall'])if($('#'+f).value!==state[f])$('#'+f).value=state[f];
  progress();saveLabel=text;
- $('#progress').textContent=encode().replace(/-/g,'').length+' / '+ids.length+' · '+text;
+ $('#progress').textContent=tallyText()+text;
  $('#progress').classList.toggle('unconfirmed',warning);
  $('#draft-status').textContent=help;
  const box=$('#carry');box.hidden=!warning;
@@ -402,12 +417,13 @@ function drawSync({doc,text,help,warning}){
  const fmt=(f,v)=>f[0]==='v'?words[v]:v||'(empty)';
  panel.innerHTML=conflicts.map(([f,x])=>'<fieldset><legend>'+esc(label(f))+'</legend><p>Saved · '+esc(fmt(f,x.remote))+'</p><p>This device · '+esc(fmt(f,x.local))+'</p><button data-pick="'+esc(f)+'">Keep saved</button> <button data-pick="'+esc(f)+'" data-local="yes">Use this device</button></fieldset>').join('');
 }
+function tallyText(){const scope=mode==='flats'?QC.flatIds:ids;return scope.filter(id=>score(id)!=='-').length+' / '+scope.length+' · '}
 function progress(){
  const code=encode(),n=s=>code.split(s).length-1,left=n('-');
- $('#progress').textContent=(ids.length-left)+' / '+ids.length+' · '+saveLabel;
- $('#summary').innerHTML='<div class="tally">'+Object.keys(words).map(k=>'<span><b>'+n(k)+'</b> '+words[k]+'</span>').join('')+'</div>';
+ $('#progress').textContent=tallyText()+saveLabel;
+ $('#summary').innerHTML='<p class=muted>All 34 shots</p><div class="tally">'+Object.keys(words).map(k=>'<span><b>'+n(k)+'</b> '+words[k]+'</span>').join('')+'</div>';
  showNotes();
- $('#next').textContent=left?'Next unrated':'Review answers';
+ $('#next').textContent=(mode==='flats'?QC.flatIds.some(id=>score(id)==='-'):left)?'Next unrated':'Review answers';
  for(let d of all('.more')){let pending=[...d.querySelectorAll('article')].filter(x=>score(x.id)==='-').length;d.querySelector('summary span').textContent=pending?' · '+pending+' unrated':' · Reviewed'}
 }
 function url(){try{history.replaceState(null,'',hash+(mode==='pairs'?'':'&view='+mode)+(lastView?'&at='+lastView:''))}catch{}}
@@ -424,13 +440,15 @@ const short={A09:'OpenAI',A10:'OpenAI',A11:'Antigravity',A12:'Antigravity',A13:'
 function tile(id){
  const v=V[id],s=score(id),title=v.engine+' · '+v.pair+' · '+v.label+' · '+id;
  let links=anchor(viewFile(v.image),'Download','data-save="'+v.image+'" target="_blank" rel="noopener"')+(v.master?link(v.master,'Master'):'')+(v.raw?link(v.raw,v.rawID||'Raw render'):'')+link(v.source,v.before||'Source')+(v.detail?link(v.detail,v.detailName):'');
- let content='<article class="variant" id="'+id+'">'+(mode==='pairs'||mode==='set'?'':'<h3>'+short[id]+'</h3>')+'<figure style="--ratio:'+v.w+' / '+v.h+'"><a class="photo" href="'+viewFile(v.image)+'" target="_blank" rel="noopener"><img data-file="'+v.image+'" width="'+v.w+'" height="'+v.h+'" loading="'+(mode!=='pairs'||id==='A09'||id==='A10'||id==='A17'||id==='A18'?'eager':'lazy')+'" decoding="async" alt="'+esc(title)+'"></a></figure>';
+ let content='<article class="variant" id="'+id+'">'+(mode==='pairs'||mode==='set'||mode==='flats'?'':'<h3>'+short[id]+'</h3>')+'<figure style="--ratio:'+v.w+' / '+v.h+'"><a class="photo" href="'+viewFile(v.image)+'" target="_blank" rel="noopener"><img data-file="'+v.image+'" width="'+v.w+'" height="'+v.h+'" loading="'+(mode!=='pairs'||id==='A09'||id==='A10'||id==='A17'||id==='A18'?'eager':'lazy')+'" decoding="async" alt="'+esc(title)+'"></a></figure>';
  content+='<div class="label"><strong>'+id+' · '+v.label+'</strong><span>'+v.w+' × '+v.h+'</span><button class="during" data-before="'+id+'" aria-pressed="false">'+(v.before?'Show '+v.before:'Show source')+'</button></div>';
+ if(v.description)content+='<p class="arrange">'+esc(v.description)+'</p>';
  content+='<div class="controls" role="group" aria-label="'+id+' verdict">'+['K','F','X'].map(value=>'<button data-verdict="'+value+'" aria-pressed="'+(s===value)+'">'+words[value]+'</button>').join('')+'</div><textarea rows="1" data-note="'+id+'" class="'+(state.notes[id]?.trim()?'has-note':'')+'" placeholder="Notes" aria-label="Notes for '+id+'">'+esc(state.notes[id])+'</textarea><div class="source">'+links+'</div></article>';
  return content
 }
 const row=([name,seq],i)=>'<div class="pair"'+(seq==='A17 A18'?' id="baggy"':'')+'>'+(i===0?'':'<h3>'+esc(name)+'</h3>')+'<div class="views">'+seq.split(' ').map(tile).join('')+'</div></div>';
 function section([slug,title,subtitle,main,extra]){
+ if(slug==='flats')return '<section class="batch" id="flats"><div class="sectionHead"><h2>Front flat lays</h2><p>ImageGen · Sample label</p><div class="flat-jumps">'+QC.flatIds.map(id=>anchor('#'+id,id)).join('')+'</div></div><div class="views">'+QC.flatIds.map(tile).join('')+'</div></section>';
  let out='<section class="batch" id="'+slug+'"><div class="sectionHead"><h2>'+title+'</h2><p>'+esc(subtitle||main[0][0])+'</p>';
  if(extra.length)out+='<a class="jump" href="#'+slug+'-takes">'+ids.filter(x=>V[x].group===slug&&V[x].extra).length+' other takes</a>';
  out+='</div>'+main.map(row).join('');
@@ -441,16 +459,17 @@ function render(){
  document.body.classList.toggle('mode',['fronts','backs'].includes(mode));
  all('.modes a').forEach(a=>a.hash==='#'+mode?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
  const front=mode==='fronts',picks=front?['A09','A11','A13','A15','A17']:['A10','A12','A14','A16','A18'];
- $('#gallery').innerHTML=mode==='set'?'<section id="set" class="batch set-view"><div class="sectionHead"><h2>Studio and flat lays</h2></div>'+row(['Black sunglasses · baggy jeans','A17 A18'],1)+row(['Flat lays · sample label','A03 A04'],2)+'</section>':mode==='pairs'?groups.map(section).join(''):'<section class="only"><div class="subhead"><h2>'+(front?'Fronts':'Backs')+'</h2>'+anchor(front?'#backs':'#fronts',front?'Compare backs':'Compare fronts')+'</div><div class="views">'+picks.map(tile).join('')+'</div></section>';
+ $('#gallery').innerHTML=mode==='flats'?section(groups[0]):mode==='set'?'<section id="set" class="batch set-view"><div class="sectionHead"><h2>Studio and flat lays</h2></div>'+row(['Black sunglasses · baggy jeans','A17 A18'],1)+row(['Flat lays · sample label','A03 A04'],2)+'</section>':mode==='pairs'?groups.map(section).join(''):'<section class="only"><div class="subhead"><h2>'+(front?'Fronts':'Backs')+'</h2>'+anchor(front?'#backs':'#fronts',front?'Compare backs':'Compare fronts')+'</div><div class="views">'+picks.map(tile).join('')+'</div></section>';
  all('.more').forEach(d=>d.ontoggle=()=>{if(d.isConnected){if(d.open)open.add(d.id);else open.delete(d.id)}});
  progress();paint()
 }
 function go(dest){
  $('.files').open=false;
- let targetMode=['fronts','backs','pairs','set'].includes(dest)?dest:dest==='feedback'?mode:'pairs';
+ let targetMode=['fronts','backs','pairs','set','flats'].includes(dest)?dest:dest==='feedback'?mode:'pairs';
  if(mode==='set'&&['A17','A18','A03','A04','baggy'].includes(dest))targetMode='set';
+ if(mode==='flats'&&QC.flatIds.includes(dest))targetMode='flats';
  if(targetMode!==mode){mode=targetMode;render()}
- if(['fronts','backs','pairs','set'].includes(dest)){lastView='';scrollTo(0,0)}
+ if(['fronts','backs','pairs','set','flats'].includes(dest)){lastView='';scrollTo(0,0)}
  else{
   let el=document.getElementById(dest);if(!el)return;
   let details=el.closest('.more');if(details){details.open=true;open.add(details.id)}
@@ -464,7 +483,7 @@ document.addEventListener('click',e=>{
  if(!e.target.closest('.files')||e.target.closest('a'))$('.files').open=false;
  const b=e.target.closest('button');if(!b)return;
  if(b.dataset.pick){sync.choose(b.dataset.pick,b.dataset.local==='yes');return}
- if(b.id==='next'){go(ids.find(id=>score(id)==='-')||'feedback');return}
+ if(b.id==='next'){go((mode==='flats'?QC.flatIds:ids).find(id=>score(id)==='-')||'feedback');return}
  const card=b.closest('article');if(!card)return;
  const id=card.id,v=V[id];
  if(b.dataset.before){
@@ -477,17 +496,17 @@ document.addEventListener('click',e=>{
   card.querySelector('.source').hidden=before;
   return
  }
- if(b.dataset.verdict){const k=b.dataset.verdict;lastView=mode==='pairs'||mode==='set'?id:'';writeField('v'+id,state.answers[id]===k?'-':k)}
+ if(b.dataset.verdict){const k=b.dataset.verdict;lastView=mode==='pairs'||mode==='set'||mode==='flats'?id:'';writeField('v'+id,state.answers[id]===k?'-':k)}
 });
 document.addEventListener('input',e=>{
  const id=e.target.dataset.note;
- if(id){lastView=mode==='pairs'||mode==='set'?id:'';writeField('t'+id,e.target.value)}
+ if(id){lastView=mode==='pairs'||mode==='set'||mode==='flats'?id:'';writeField('t'+id,e.target.value)}
  else if(['name','overall'].includes(e.target.id)){lastView='feedback';writeField(e.target.id,e.target.value)}
 });
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('.files').open){$('.files').open=false;$('.files summary').focus()}});
 enableCopy(()=>[ballotText(state,pendingDraft(state)?'This device · unsynced changes':'Your review')]);
 $('#overall').value=state.overall;$('#name').value=state.name;
-if(['fronts','backs','set'].includes(seed.get('view')))mode=seed.get('view');
+if(['fronts','backs','set','flats'].includes(seed.get('view')))mode=seed.get('view');
 render();
 const at=seed.get('at')||'';
 if(at)go(at);
@@ -534,7 +553,7 @@ async function load(){
  let counts=Object.fromEntries(ids.map(id=>[id,{K:0,F:0,X:0}]));
  let people=subs.map(m=>{
  let totals={K:0,F:0,X:0};
- const rows=ids.map(id=>{
+ const rows=[...QC.flatIds,...QC.priorIds].map(id=>{
  let index=m.ids.indexOf(id),v=index>=0?m.answers[index]:'-',note=m.notes?.[id]||'';
  if(note.trim()&&v!=='X')v='F';
  if(v==='K'||v==='F'||v==='X'){totals[v]++;counts[id][v]++}
