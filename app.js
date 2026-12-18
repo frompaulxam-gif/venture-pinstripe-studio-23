@@ -10,7 +10,8 @@ async function openBytes(b,id){
  return crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12),additionalData:enc(id)},key,b.slice(12))
 }
 async function file(id){
- const r=await fetch('media/'+id+'.bin'+(['04','04p','index'].includes(id)?'?v=studio2':''));if(!r.ok)throw Error('Load');
+ const r=await fetch('media/'+id+'.bin',{signal:AbortSignal.timeout(60000)});
+ if(!r.ok)throw Error('Load');
  return openBytes(await r.arrayBuffer(),id)
 }
 async function seal(row){
@@ -18,13 +19,13 @@ async function seal(row){
  let s=String.fromCharCode(...iv);const u=new Uint8Array(data);for(let pos=0;pos<u.length;pos+=16384)s+=String.fromCharCode(...u.subarray(pos,pos+16384));return btoa(s)
 }
 async function readRemote(){
- for(let n=0;n<3;n++){
-  const control=new AbortController(),timer=setTimeout(()=>control.abort(),14000);
+ for(let n=0;n<2;n++){
+  const control=new AbortController(),timer=setTimeout(()=>control.abort(),6500);
   try{
    const r=await fetch(endpoint,{cache:'no-store',signal:control.signal});
    if(!r.ok)throw Error('Read');
    return await r.json()
-  }catch(e){if(n===2)throw e}
+  }catch(e){if(n===1)throw e}
   finally{clearTimeout(timer)}
   await new Promise(done=>setTimeout(done,700*(n+1)))
  }
@@ -38,29 +39,207 @@ async function read(){
  if(!rows.every(r=>typeof r?.name==='string'&&r?.ids?.join()==ids.join()&&/^[KFX-]{31}$/.test(r.answers)&&typeof r?.notes==='object'&&r.notes&&Object.values(r.notes).every(v=>typeof v==='string')&&typeof r.overall==='string'&&typeof r.ts==='string'))throw Error('Invalid row');
  return {db,rows}
 }
-function matches(a,b){
- return a&&b&&a.name===b.name&&a.answers===b.answers&&a.overall===b.overall&&ids.every(id=>(a.notes[id]||'')===(b.notes[id]||''))
+
+// Per-field outbox in the original draft. Keep raw votes as well as effective
+// note-aware scores. Only the encrypted row ever leaves the browser.
+function studioSync(){
+ const storageKey=QC.key, fields=['name','overall',...ids.flatMap(i=>['v'+i,'t'+i])];
+ const fresh=()=>crypto.randomUUID(), eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ const present=x=>typeof x==='string'&&x.trim().length>0;
+ const value=(field,source)=>source?.[field]??(field[0]==='v'?'-':'');
+ const hasValue=(f,x)=>present(x)&&!(f[0]==='v'&&x==='-');
+ const copy=x=>JSON.parse(JSON.stringify(x));
+ const display=n=>n.trim()||'Anonymous',normal=n=>display(n).toLowerCase();
+ const empty=()=>({answers:{},notes:{},name:'',overall:''});
+ function get(){
+  const v=JSON.parse(localStorage.getItem(storageKey)||'null');
+  if(v&&(!v.answers||!v.notes||typeof v.overall!=='string'||typeof v.name!=='string'))throw Error('Invalid local draft');
+  return v
+ }
+ function pack(x){
+  const f={name:x.name,overall:x.overall};
+  for(const id of ids){f['v'+id]=x.answers[id]||'-';f['t'+id]=x.notes[id]||''}
+  return f
+ }
+ function assign(x,f,val){
+  if(f==='name'||f==='overall')x[f]=val;
+  else if(f[0]==='v')x.answers[f.slice(1)]=val;
+  else x.notes[f.slice(1)]=val
+ }
+ function fromRow(r){
+  if(!r)return {};
+  const votes=/^[KFX-]{31}$/.test(r.votes)?r.votes:r.answers;
+  const f={name:r.name==='Anonymous'?'':r.name,overall:r.overall};
+  ids.forEach((id,i)=>{f['v'+id]=votes[i];f['t'+id]=r.notes[id]||''});
+  return f
+ }
+ function migrate(doc){
+  if(doc._sync?.version===2)return doc;
+  const values=pack(doc),outbox={};
+  for(const f of fields)if(hasValue(f,values[f]))outbox[f]={from:value(f),to:values[f],id:fresh(),legacy:true};
+  doc._sync={version:2,base:{},outbox,conflicts:{},rid:fresh(),attached:false};
+  return doc
+ }
+ let memoryOnly=false,invalid=false,doc;
+ try{doc=migrate(get()||empty())}catch(e){invalid=true;doc=migrate(empty())}
+ let scheduled,running=false,again=false,backoff=1000,phase='checking',refresh=()=>{},verified=false;
+ const meta=()=>doc._sync;
+ const dirty=()=>Object.keys(meta().outbox).length>0;
+ const conflict=()=>Object.keys(meta().conflicts).length>0;
+ const nonempty=()=>{const vals=pack(doc);return fields.some(f=>f!=='name'&&hasValue(f,vals[f]))};
+ function persist(){
+  if(invalid)return;
+  try{const value=JSON.stringify(doc);if(localStorage.getItem(storageKey)!==value)localStorage.setItem(storageKey,value);memoryOnly=false}catch{memoryOnly=true}
+ }
+ function latest(){
+  if(memoryOnly||invalid)return;
+  let x;try{x=get()}catch{invalid=true;return}
+  if(x&&!eq(doc,x)){doc=migrate(x);verified=false}
+ }
+ function tell(status=phase){
+  phase=status;
+  let text=phase,help='';
+  if(invalid){text='Device error';help='The saved draft could not be read. This tab will not overwrite it. Copy your answers.'}
+  else if(conflict()){text='Check edits';help='Two versions differ. Both are kept. Choose which to use below.'}
+  else if(phase==='Offline'||phase==='Retrying'){
+   help=dirty()?'Changes are on this device. Sync will retry automatically.':'Could not check the latest answers. Retrying automatically.'
+  }else if(phase==='waiting'){text='On device';help='Your name will sync with your first answer.'}
+  else if(dirty()){text='Saving…';help='Saved on this device. Syncing changes…'}
+  else if(verified&&meta().attached){text='Saved';help='Saved and verified in Results.'}
+  else if(phase==='checking'){text='Checking…';help='Checking for saved answers…'}
+  else{text='Autosave on';help='Your answers save automatically.'}
+  if(memoryOnly&&!invalid){
+   if(dirty())text='Keep open';
+   help=dirty()?'Device storage is unavailable. Keep this tab open while sync retries.':'Device storage is unavailable. '+help
+  }
+  refresh({doc:copy(doc),text,help,warning:conflict()||invalid||memoryOnly||['Retrying','Offline'].includes(text),phase})
+ }
+ function schedule(ms=0){
+  clearTimeout(scheduled);
+  if(invalid)return;
+  scheduled=setTimeout(run,ms)
+ }
+ function edit(f,val,resolve=false){
+  if(!fields.includes(f))return;
+  latest();
+  const m=meta(),previous=value(f,pack(doc));
+  if(!resolve&&previous===val)return;
+  m.outbox[f]={from:m.outbox[f]?.from??value(f,m.base),seen:m.outbox[f]?.seen??m.stamps?.[f]??'',to:val,id:fresh()};
+  delete m.conflicts[f];assign(doc,f,val);verified=false;
+  persist();tell('pending');schedule(f[0]==='v'?35:500)
+ }
+ function choose(f,ours){
+  const alt=meta().conflicts[f];if(!alt)return;
+  latest();if(!eq(alt,meta().conflicts[f])){tell();return}
+  if(ours)edit(f,alt.local,true);
+  else {delete meta().conflicts[f];persist();tell();schedule()}
+ }
+ function target(rows,m,values){
+  const r=rows.find(x=>x.rid===m.rid);
+  if(r)return r;
+  const name=m.attached?value('name',m.base):values.name;
+  return rows.find(x=>normal(x.name)===normal(name))
+ }
+ function merge(row,sent){
+  const m=meta(),remote=fromRow(row);
+  if(!row&&m.attached)throw Error('Missing row');
+  if(row?.rid)m.rid=row.rid;
+  for(const f of fields){
+   const now=value(f,remote),pending=m.outbox[f];
+   if(pending){
+    if(pending.to===now||(f==='name'&&normal(pending.to)===normal(now))){
+     delete m.outbox[f]
+    }else if(sent&&sent[f]&&now===sent[f].to){
+     pending.from=now;pending.seen=row?.stamps?.[f]||''
+    }else if(now!==pending.from||((row?.stamps?.[f]||'')!==(pending.seen||''))){
+     m.conflicts[f]={local:pending.to,remote:now};
+     delete m.outbox[f]
+    }
+   }
+   if(m.conflicts[f]){
+    if(m.conflicts[f].local===now)delete m.conflicts[f];
+    else m.conflicts[f].remote=now
+   }
+   if(!m.outbox[f])assign(doc,f,now)
+  }
+  m.attached=!!row;m.base=remote;m.stamps=row?.stamps||{};
+ }
+ function rowFor(remote,values,m){
+  const votes=ids.map(i=>values['v'+i]).join('');
+  const notes=Object.fromEntries(ids.filter(i=>values['t'+i]).map(i=>[i,values['t'+i]]));
+  const answers=ids.map((i,n)=>present(notes[i])&&votes[n]!=='X'?'F':votes[n]).join('');
+  const stamps={...remote?.stamps};
+  for(const [f,x] of Object.entries(m.outbox))stamps[f]=x.id;
+  return {...remote,stamps,name:display(values.name),ts:new Date().toISOString(),answers,votes,notes,ids,overall:values.overall,rid:m.rid,rev:fresh()}
+ }
+ async function sync(){
+  const {db,rows}=await readBoard();
+  latest();if(invalid)return;
+  const m=meta(),row=target(rows,m,pack(doc));
+  merge(row);verified=!!row&&!dirty();
+  if(row||dirty()||conflict())persist();
+  tell('idle');
+  if(!dirty())return;
+  if(!row&&!nonempty()){
+   // A name without a vote or note does not create a phantom submission.
+   if(Object.keys(m.outbox).every(f=>f==='name')){
+    tell('waiting');return
+   }
+   throw Error('Verify')
+  }
+  const values=pack(doc),sent=copy(m.outbox),next=rowFor(row,values,m);
+  if(rows.some(x=>x!==row&&normal(x.name)===normal(next.name))){
+   m.conflicts.name={local:next.name,remote:row?.name||'Anonymous'};
+   delete m.outbox.name;assign(doc,'name',value('name',m.base));persist();tell();schedule();return
+  }
+  const cipher=local?next:await seal(next),index=rows.indexOf(row);
+  const body={...db,submissions:[...db.submissions]};
+  if(index>=0){
+   body.history=[body.submissions[index],...(db.history||[])];
+   body.submissions.splice(index,1)
+  }
+  body.submissions.unshift(cipher);
+  if(!eq(db,(await readBoard()).db))throw Error('Concurrent update');
+  latest();
+  if(invalid||!eq(sent,meta().outbox)){again=true;return}
+  if(local)localStorage.setItem(storage+':submissions',JSON.stringify(body));
+  else {
+   const payload=JSON.stringify(body);
+   const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:payload,signal:AbortSignal.timeout(16000),keepalive:payload.length<58000});
+   if(!res.ok)throw Error('Write')
+  }
+  const ack=await readBoard(),confirmed=ack.rows.find(x=>x.rev===next.rev);
+  if(!eq(confirmed,next)||!db.submissions.every((x,i)=>i===index||ack.db.submissions.some(v=>eq(v,x)))||
+    !(body.history||[]).every(x=>(ack.db.history||[]).some(y=>eq(x,y))))throw Error('Verification');
+  latest();
+  if(!invalid){
+   merge(confirmed,sent);verified=!dirty();persist();tell('idle');
+   if(dirty())again=true
+  }
+ }
+ async function run(){
+  if(invalid)return;
+  if(running){again=true;return}
+  if(!navigator.onLine){tell('Offline');return}
+  running=true;again=false;
+  try{
+   if(navigator.locks)await navigator.locks.request(storageKey+':sync',sync);else await sync();
+   backoff=1000
+  }catch{
+   verified=false;tell(navigator.onLine?'Retrying':'Offline');
+   schedule(backoff+Math.round(Math.random()*250));backoff=Math.min(30000,backoff*2)
+  }finally{running=false;if(again)schedule(100)}
+ }
+ function wake(){latest();tell('checking');schedule()}
+ addEventListener('storage',e=>{if(e.key===storageKey){latest();tell('checking');schedule(120)}});
+ addEventListener('online',wake);
+ addEventListener('offline',()=>tell('Offline'));
+ addEventListener('pageshow',e=>{if(e.persisted)wake()});
+ addEventListener('visibilitychange',()=>{if(document.hidden){if(dirty())run()}else wake()});
+ addEventListener('pagehide',()=>{if(dirty())run()});
+ return {attach(fn){refresh=fn;tell();schedule()},edit,choose,retry:wake}
 }
 const readBoard=read;
-async function save(row,expected){
- const {db,rows}=await read(),lower=x=>x.name.trim().toLowerCase();
- const prev=JSON.stringify(db),prior=rows.find(r=>lower(r)===lower(row));
- if(JSON.stringify(prior)!==JSON.stringify(expected))throw Error('Changed');
- const priorRows=db.submissions.filter((_,i)=>lower(rows[i])===lower(row));
- if(priorRows.length)db.history=[...priorRows,...(db.history||[])];
- db.submissions=db.submissions.filter((_,i)=>lower(rows[i])!==lower(row));
- db.submissions.unshift(local?row:await seal(row));
- if(local)localStorage.setItem(storage+':submissions',JSON.stringify(db));
- else{
-  const control=new AbortController(),timer=setTimeout(()=>control.abort(),20000);
-  try{if(JSON.stringify(await readRemote())!==prev)throw Error('Changed');await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(db),signal:control.signal})}
-  catch{ /* Check for a recorded submission before reporting failure. */ }
-  finally{clearTimeout(timer)}
- }
- const again=await read();
- if(!(db.history||[]).every(b=>(again.db.history||[]).includes(b)))throw Error('Previous answers missing');
- if(!rows.filter(x=>lower(x)!==lower(row)).every(v=>again.rows.some(x=>JSON.stringify(x)===JSON.stringify(v)))||!again.rows.some(r=>JSON.stringify(r)===JSON.stringify(row)))throw Error('Verify')
-}
 
 const blobs=new Map();
 async function blob(id){
@@ -126,91 +305,52 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const words={K:'Keep',F:'Flag',X:'Kill','-':'Unrated'};
 const anchor=(url,label,atr='')=>'<a href="'+esc(url)+'" '+atr+'>'+esc(label)+'</a>';
 const link=(url,label)=>anchor(viewFile(url),label,'target="_blank" rel="noopener"');
-const read=k=>{try{return JSON.parse(localStorage.getItem(k)||'null')}catch{return null}};
-const state={answers:{},notes:{},name:'',overall:'',...read(key)};
-let imported=0,mode='pairs',open=new Set(),lastView='',problem=false;
+const state={answers:{},notes:{},name:'',overall:''};
+let mode='pairs',open=new Set(),lastView='',saveLabel='Checking…';
+const seed=new URLSearchParams(location.hash.slice(1));
 function score(id){let x=state.answers[id]||'-';return (state.notes[id]||'').trim()&&x!=='X'?'F':x}
 function encode(){return ids.map(score).join('')}
-if(!read(key)){
- for(const d of old){let ob=read(d.key);
-  if(!ob)continue;
-  for(let z of d.ids){let answer=ob.answers?.[z]||'-',note=ob.notes?.[z]||'';
-   if(answer!=='-'||note.trim()){state.answers[z]=answer;state.notes[z]=note;imported++}
-  }
- }
- if(imported){$('#carry').hidden=false;$('#carry').textContent='Carried over '+imported+' answers from the earlier drafts in this browser. Earlier reviews stay separate.'}
-}
-const seed=new URLSearchParams(location.hash.slice(1));
-const v=seed.get('r');
-// Distinguish this browser's draft from an identical, verified shared response.
-const badge=$('#progress'),notice=$('#carry'),sender=$('#send'),hint=$('#draft-status');
-const compactNotes=()=>ids.filter(id=>state.notes[id]?.trim());
-let savedLocal=read(key), shared=null, checked=false, sending=false, conflict=false;
-const current=()=>({name:state.name.trim()||'Anonymous',answers:encode(),ids,notes:{...state.notes},overall:state.overall});
-const hasContent=()=>/[KFX]/.test(encode())||!!state.overall.trim()||compactNotes().length>0;
-const confirmed=()=>shared&&matches(shared,current());
-const draftOnDevice=x=>x&&((x.overall||'').trim()||ids.some(k=>/[KFX]/.test(x.answers?.[k]||'')||x.notes?.[k]?.trim()));
-const restoreFromLink=!!(v&&[29,ids.length].includes(v.length)&&/^[KFX-]+$/.test(v)&&/[KFX]/.test(v)&&!draftOnDevice(savedLocal));
-if(restoreFromLink)ids.slice(0,v.length).forEach((id,i)=>state.answers[id]=v[i]);
-function showStatus(){
- const content=hasContent(),verified=confirmed(),n=ids.filter(k=>score(k)!=='-').length;
- let lab='',line='';
- if(sending){lab='Sending…';line='Checking delivery…'}
- else if(verified){lab='Sent';line='Answers received. You can check them in Results.'}
- else if(conflict){lab='Check draft';line='Another tab has newer edits. Copy these answers before reloading.'}
- else if(problem){lab='Unsaved';line='This browser cannot save your changes. Copy answers to keep them.'}
- else if(content&&!checked){lab='Checking…';line='Checking for an earlier submission…'}
- else if(content&&checked==='offline'){lab='Check results';line='Couldn’t check delivery. Your draft is on this device. Check Results or copy your answers.'}
- else if(content){lab='Not sent';line='Saved on this device. Send answers to share your edits.'}
- else {lab='Your notes';line='Choose a shot or add a note before sending.'}
- badge.textContent=n+' / '+ids.length+' · '+lab;
- badge.classList.toggle('unconfirmed',!!content&&!verified&&!sending);
- sender.disabled=sending||!content||!!verified||conflict;
- sender.textContent=sending?'Sending…':verified?'Sent':'Send answers';
- hint.textContent=line;
- notice.hidden=!content||!!verified||sending;
- if(!notice.hidden)notice.innerHTML='<span>'+esc(line)+'</span><a href="#feedback">Check answers</a>';
-}
+const sync=studioSync();
 function showNotes(){
- const list=compactNotes(),section=$('#shot-notes');
+ const list=ids.filter(id=>state.notes[id]?.trim()),section=$('#shot-notes');
  section.hidden=!list.length;
- section.innerHTML=list.map(id=>'<li><a href="#'+id+'">'+id+' · '+esc(V[id].label)+'</a><span>'+esc(state.notes[id])+'</span></li>').join('');
- showStatus()
+ section.innerHTML=list.map(id=>'<li><a href="#'+id+'">'+id+' · '+esc(V[id].label)+'</a><span>'+esc(state.notes[id])+'</span></li>').join('')
 }
-function persist(){
- if(JSON.stringify(read(key))!==JSON.stringify(savedLocal)){
-  conflict=true;showStatus();return
+function writeField(field,val){
+ $('#copy-fallback').hidden=true;$('#status').textContent='';
+ sync.edit(field,val);url()
+}
+function drawSync({doc,text,help,warning}){
+ Object.assign(state,doc);
+ for(const id of ids){
+  const card=document.getElementById(id);if(!card)continue;
+  const val=state.notes[id]||'',t=card.querySelector('textarea');
+  if(t.value!==val)t.value=val;
+  t.classList.toggle('has-note',!!val.trim());
+  for(const b of card.querySelectorAll('[data-verdict]'))b.setAttribute('aria-pressed',String(score(id)===b.dataset.verdict))
  }
- try{localStorage.setItem(key,JSON.stringify(state));savedLocal=JSON.parse(JSON.stringify(state));problem=false}
- catch{problem=true}
+ for(const f of ['name','overall'])if($('#'+f).value!==state[f])$('#'+f).value=state[f];
+ progress();saveLabel=text;
+ $('#progress').textContent=encode().replace(/-/g,'').length+' / '+ids.length+' · '+text;
+ $('#progress').classList.toggle('unconfirmed',warning);
+ $('#draft-status').textContent=help;
+ const box=$('#carry');box.hidden=!warning;
+ if(warning)box.innerHTML='<span>'+esc(help)+'</span><a href="#feedback">Your notes</a>';
+ const conflicts=Object.entries(doc._sync?.conflicts||{}),panel=$('#conflicts');
+ panel.hidden=!conflicts.length;
+ const label=f=>f==='name'?'Reviewer name':f==='overall'?'Overall notes':f.slice(1)+(f[0]==='t'?' note':' vote');
+ const fmt=(f,v)=>f[0]==='v'?words[v]:v||'(empty)';
+ panel.innerHTML=conflicts.map(([f,x])=>'<fieldset><legend>'+esc(label(f))+'</legend><p>Saved · '+esc(fmt(f,x.remote))+'</p><p>This device · '+esc(fmt(f,x.local))+'</p><button data-pick="'+esc(f)+'">Keep saved</button> <button data-pick="'+esc(f)+'" data-local="yes">Use this device</button></fieldset>').join('');
 }
-function checkSibling(){
- if(JSON.stringify(read(key))!==JSON.stringify(savedLocal)){conflict=true;showStatus()}
-}
-window.addEventListener('storage',e=>{if(e.key===key)checkSibling()});
-async function reconcile(){
- if(!hasContent()){checked=true;return}
- const snapshot=current();
- try{
-  const {rows}=await readBoard();
-  if(!sending&&matches(snapshot,current()))shared=rows.find(r=>r.name.trim().toLowerCase()===snapshot.name.toLowerCase())||null;
-  checked=true
- }catch{checked='offline'}
- showStatus()
-}
-
 function progress(){
  const code=encode(),n=s=>code.split(s).length-1,left=n('-');
- $('#progress').textContent=(ids.length-left)+' / '+ids.length+'  ·  Send';
+ $('#progress').textContent=(ids.length-left)+' / '+ids.length+' · '+saveLabel;
  $('#summary').innerHTML='<div class="tally">'+Object.keys(words).map(k=>'<span><b>'+n(k)+'</b> '+words[k]+'</span>').join('')+'</div>';
  showNotes();
  $('#next').textContent=left?'Next unrated':'Review answers';
  for(let d of all('.more')){let pending=[...d.querySelectorAll('article')].filter(x=>score(x.id)==='-').length;d.querySelector('summary span').textContent=pending?' · '+pending+' unrated':' · Reviewed'}
 }
-function url(){try{history.replaceState(null,'',hash+'&r='+encode()+(mode==='pairs'?'':'&view='+mode)+(lastView?'&at='+lastView:''))}catch{}}
-function store(){
- persist();progress();$('#copy-fallback').hidden=true;$('#status').textContent='';url()
-}
+function url(){try{history.replaceState(null,'',hash+(mode==='pairs'?'':'&view='+mode)+(lastView?'&at='+lastView:''))}catch{}}
 function files(v){
  let choices=[link(v.image,v.label)];
  if(v.master)choices.push(link(v.master,'Master'));
@@ -263,6 +403,7 @@ document.addEventListener('click',e=>{
  if(a&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey){e.preventDefault();go(a.hash.slice(1));return}
  if(!e.target.closest('.files')||e.target.closest('a'))$('.files').open=false;
  const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.pick){sync.choose(b.dataset.pick,b.dataset.local==='yes');return}
  if(b.id==='next'){go(ids.find(id=>score(id)==='-')||'feedback');return}
  const card=b.closest('article');if(!card)return;
  const id=card.id,v=V[id];
@@ -276,39 +417,14 @@ document.addEventListener('click',e=>{
   card.querySelector('.source').hidden=before;
   return
  }
- if(b.dataset.verdict){const k=b.dataset.verdict;state.answers[id]=state.answers[id]===k?'-':k;update(id)}
+ if(b.dataset.verdict){const k=b.dataset.verdict;lastView=mode==='pairs'||mode==='set'?id:'';writeField('v'+id,state.answers[id]===k?'-':k)}
 });
-function update(id){
- let card=document.getElementById(id);
- for(let b of card.querySelectorAll('[data-verdict]'))b.setAttribute('aria-pressed',String(score(id)===b.dataset.verdict));
- card.querySelector('textarea').classList.toggle('has-note',!!state.notes[id]?.trim());
- lastView=(mode==='pairs'||mode==='set')?id:'';store()
-}
 document.addEventListener('input',e=>{
- let id=e.target.dataset.note;
- if(id){state.notes[id]=e.target.value;update(id)}
- else if(['name','overall'].includes(e.target.id)){state[e.target.id]=e.target.value;lastView='feedback';store()}
+ const id=e.target.dataset.note;
+ if(id){lastView=mode==='pairs'||mode==='set'?id:'';writeField('t'+id,e.target.value)}
+ else if(['name','overall'].includes(e.target.id)){lastView='feedback';writeField(e.target.id,e.target.value)}
 });
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('.files').open){$('.files').open=false;$('.files summary').focus()}});
-sender.onclick=async()=>{
- checkSibling();
- if(sender.disabled||!hasContent()||sending||conflict)return;
- const row={...current(),ts:new Date().toISOString()},msg=$('#status');
- sending=true;msg.textContent='';showStatus();
- try{
-  const {rows}=await readBoard(),prior=rows.find(r=>r.name.trim().toLowerCase()===row.name.toLowerCase());
-  if(!matches(row,current())||conflict){msg.textContent='You made more changes. Check your draft before sending.';return}
-  if(prior&&!matches(prior,row)){
-   if(!window.confirm('There are already answers under this name. Send this draft as a revision? The earlier version will stay in the review history.'))return
-  }
-  if(!prior||!matches(prior,row))await save(row,prior);
-  checked=true;shared=row;$('#copy-fallback').hidden=true;
-  if(!matches(row,current()))msg.textContent='Earlier answers received. Your latest changes are still on this device.'
- }catch{
-  checked='offline';msg.textContent='Could not verify delivery. Check Results before trying again or use Copy answers.'
- }finally{sending=false;showStatus()}
-};
-
 $('#copy').onclick=async()=>{
  const t=['Venture · Navy Pinstripe',state.name,...ids.map(id=>id+': '+score(id)+' · '+V[id].engine+' · '+V[id].label+(state.notes[id]?' | '+state.notes[id]:'')),'Overall: '+state.overall].join('\n');
  try{await navigator.clipboard.writeText(t);$('#status').textContent='Answers copied.';$('#copy-fallback').hidden=true}
@@ -319,11 +435,9 @@ if(['fronts','backs','set'].includes(seed.get('view')))mode=seed.get('view');
 render();
 const at=seed.get('at')||'';
 if(at)go(at);
-if(restoreFromLink||imported)store();
-else if(v)url();
-reconcile();
+sync.attach(drawSync);
+if(seed.has('r'))url();
 window.addEventListener('hashchange',()=>location.reload());
-
 }
 function results(){
 'use strict';
@@ -332,23 +446,11 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const label={K:'Keep',F:'Flag',X:'Kill','-':'—'};
 const item=id=>'<a href="'+jumpTo(id)+'">'+id+'</a><small>'+esc(data[id].engine)+' · '+esc(data[id].label)+'</small>';
 document.querySelector('#links').innerHTML=ids.map(id=>'<div><span>'+id+'</span><a href="'+viewFile(data[id].image)+'" target="_blank">'+esc(data[id].engine)+' · '+esc(data[id].label)+'</a></div>').join('');
-function deviceDraft(rows){
- const panel=document.querySelector('#device');panel.hidden=true;
- let d;try{d=JSON.parse(localStorage.getItem(key)||'null')}catch{return}
- if(!d)return;
- const code=ids.map(id=>{let v=d.answers?.[id]||'-';return d.notes?.[id]?.trim()&&v!=='X'?'F':v}).join('');
- const total=code.replace(/-/g,'').length;
- if(!total&&!d.overall?.trim())return;
- const localRow={name:d.name?.trim()||'Anonymous',answers:code,notes:d.notes||{},overall:d.overall||''};
- if(matches(rows?.find(x=>x.name.trim().toLowerCase()===localRow.name.toLowerCase()),localRow))return;
- panel.innerHTML=(rows?'Unsent draft':'Draft on this device')+' · '+total+' of '+ids.length+' rated. <a href="'+jumpTo('feedback')+'">Check notes and send</a>';
- panel.hidden=false
-}
 async function load(){
  const out=document.querySelector('#out');
  try{
  const subs=(await read()).rows.sort((a,b)=>new Date(b.ts)-new Date(a.ts));
- deviceDraft(subs);
+
  if(!subs.length){out.innerHTML='<p>No shared answers yet. <a href="'+jumpTo('feedback')+'">Review photos</a></p>';return}
  let counts=Object.fromEntries(ids.map(id=>[id,{K:0,F:0,X:0}]));
  let people=subs.map(m=>{
@@ -362,9 +464,17 @@ async function load(){
  return '<section class="person"><h2>'+esc(m.name)+'</h2><p class="muted">'+esc(new Date(m.ts).toLocaleString('en-GB'))+'</p><div class="tally"><span>'+totals.K+' Keep</span><span>'+totals.F+' Flag</span><span>'+totals.X+' Kill</span></div>'+(m.overall?'<p class="result-note">'+esc(m.overall)+'</p>':'')+'<table><thead><tr><th>Shot</th><th>Verdict</th><th>Notes</th></tr></thead><tbody>'+rows+'</tbody></table></section>'
  }).join('');
  out.innerHTML='<p class="muted">Submitted reviews</p>'+people+(subs.length>1?'<h2>Totals</h2><table><thead><tr><th>Shot</th><th>Keep</th><th>Flag</th><th>Kill</th></tr></thead><tbody>'+ids.map(id=>'<tr><td>'+item(id)+'</td><td>'+counts[id].K+'</td><td>'+counts[id].F+'</td><td>'+counts[id].X+'</td></tr>').join('')+'</tbody></table>':'')
- }catch{deviceDraft(null);out.textContent='Could not load answers. Tap Refresh to retry.'}
+ }catch{out.textContent='Could not load answers. Tap Refresh to retry.'}
 }
-document.querySelector('#refresh').onclick=load;load();window.addEventListener('storage',load);
+document.querySelector('#refresh').onclick=load;
+const sync=studioSync();
+sync.attach(({text,help,warning,phase})=>{
+ const panel=document.querySelector('#device');
+ panel.hidden=!warning&&text!=='Saving…';
+ if(!panel.hidden)panel.innerHTML=esc(help)+' <a href="'+jumpTo('feedback')+'">Your notes</a>';
+ if(phase==='idle'&&text==='Saved')load()
+});
+load();
 
 }
 run();

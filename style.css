@@ -55,3 +55,9 @@ figure.failed::after{content:"Tap to open photo"}figure img:not([src]){visibilit
  #carry:not([hidden]){font-size:13px}
 }
 @media(max-width:365px){.modes a{font-size:12px}.identity{gap:4px}.bar .identity h1{font-size:15px}.bar .identity .progress{font-size:12px}}
+#conflicts{margin:10px 0 18px}#conflicts fieldset{min-inline-size:0;border:1px solid var(--rule);padding:14px;margin:8px 0}
+#conflicts legend{font-weight:600}#conflicts p{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 10px;font-size:15px}
+#conflicts button{min-height:44px;margin:4px 0}
+#progress{white-space:nowrap;font-variant-numeric:tabular-nums}
+#draft-status{min-height:20px}
+@media(max-width:385px){.identity{gap:4px}.bar h1{font-size:16px}.identity .progress{font-size:12px}}
