@@ -29,3 +29,29 @@ figure.failed::after{content:"Tap to open photo"}figure img:not([src]){visibilit
 #full{display:block;max-width:100%;max-height:calc(100svh - 90px);margin:0 auto;object-fit:contain}
 #zoom{cursor:zoom-in}#filename{font-size:14px}#loading{margin:40px 0}
 #send:disabled{opacity:.7;cursor:wait}
+#progress.unconfirmed {color:#934000;font-weight:600}
+#carry:not([hidden]){display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;padding:11px 14px;background:#fff5e4;color:#6f370b;font-size:14px;line-height:1.45;border-radius:6px}
+#carry a{font-weight:600}
+#draft-status {font-size:14px;color:#47566d;line-height:1.5;margin:12px 0}
+#shot-notes{list-style:none;margin:15px 0 0;padding:0}
+#shot-notes li{border-top:1px solid var(--rule);display:grid;grid-template-columns:minmax(95px,19%) 1fr;gap:10px;padding:12px 0;font-size:15px;line-height:1.45}
+#shot-notes span{white-space:pre-wrap;overflow-wrap:anywhere}
+#feedback .status:empty{display:none}#feedback .status{margin:12px 0;color:#803700}
+#send:disabled{cursor:default;opacity:.62}
+#send:enabled:hover{background:#234976}
+#send:enabled:active{background:#102645}
+#feedback .help{line-height:1.5}
+.variant textarea.has-note{min-height:64px;height:auto;field-sizing:content}
+.draft-result{padding:14px 16px;line-height:1.5;background:#fff5e4;margin-top:18px;border-radius:6px;color:#6f370b}
+.draft-result a{display:inline-block;font-weight:600}
+.set-view .pair>h3{font-size:18px}
+.set-view .pair+.pair{margin-top:34px}
+.set-view .views{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:680px){
+ .set-view .views{grid-template-columns:1fr}
+ .modes a{padding:12px 7px;font-size:13px}
+ .modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%;text-align:center}
+ .toolbar{flex-wrap:wrap}.modes a:nth-child(n){padding-inline:1px}
+ #carry:not([hidden]){font-size:13px}
+}
+@media(max-width:365px){.modes a{font-size:12px}.identity{gap:4px}.bar .identity h1{font-size:15px}.bar .identity .progress{font-size:12px}}
