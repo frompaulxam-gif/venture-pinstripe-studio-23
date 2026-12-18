@@ -241,6 +241,66 @@ function studioSync(){
 }
 const readBoard=read;
 
+// Names and comments can themselves contain pasted links. Copy only human-readable review fields.
+function plainReview(s){
+ let value=String(s??'').replace(/[\u200B-\u200D\uFEFF]/g,'');
+ for(const secret of [k,endpoint,QC.key])if(secret)value=value.split(secret).join('[removed]');
+ return value.replace(/(?:[a-z][\w+.-]{1,25}:\/\/|(?:applenotes|mailto|data|blob):|www\.|\b(?:[\w-]+\.)+[a-z]{2,}\/)[^\s<>]+/gi,'[link removed]')
+ .replace(/(?:#|\?|&)(?:k|key|token|access_token|auth|secret)[^\s]*/gi,'[removed]')
+ .replace(/\b(?:bearer\s+|(?:api[ _-]?key|pass(?:word|code)|private[ _-]?key|key|token|secret|auth(?:orization)?|access[ _-]?token)\s*[:=]\s*)[^\s]+/gi,'[removed]')
+ .replace(/[a-zA-Z0-9_+\/-]{28,}(?:[.=][a-zA-Z0-9_+\/.-]*)*/g,'[removed]');
+}
+const copyLabels={K:'Keep',F:'Flag',X:'Kill','-':'Unrated'};
+function ballotText(doc,origin){
+ const server=typeof doc.answers==='string',arr=doc.ids||ids;
+ const totals={K:0,F:0,X:0,'-':0},rows=[],unrated=[];
+ for(const id of ids){
+  const item=QC.data[id],comment=doc.notes?.[id]||'';
+  const raw=(server?(doc.votes||doc.answers)[arr.indexOf(id)]:doc.answers[id])||'-';
+  let verdict=server?doc.answers[arr.indexOf(id)]:raw;
+  if(comment.trim()&&verdict!=='X')verdict='F';
+  totals[verdict]++;
+  if(verdict==='-'&&!comment.trim()){unrated.push(id);continue}
+  let line=[id+' '+item.label,item.engine,item.pair,copyLabels[verdict]].join(' · ');
+  if(raw!==verdict&&raw!=='-')line+=' (vote '+copyLabels[raw]+')';
+  if(comment.trim())line+='\n  '+comment.trim().replace(/\n/g,'\n  ');
+  rows.push(line)
+ }
+ const lines=[[origin,doc.name?.trim(),server?new Date(doc.ts).toISOString():null].filter(Boolean).join(' · '),
+  (ids.length-unrated.length)+' of '+ids.length+' rated · '+Object.keys(totals).map(v=>totals[v]+' '+copyLabels[v]).join(' · '),...rows];
+ if(doc.overall?.trim())lines.push('Overall · '+doc.overall.trim());
+ if(unrated.length)lines.push('Unrated · '+unrated.join(', '));
+ for(const [f,pair] of Object.entries(doc._sync?.conflicts||{})){
+  const field=f==='name'?'Name':f==='overall'?'Overall':f.slice(1)+(f[0]==='v'?' vote':' note');
+  const fmt=v=>f[0]==='v'?copyLabels[v]:(v||'(empty)');
+  lines.push(field+' · unresolved','  Saved · '+fmt(pair.remote),'  This device · '+fmt(pair.local))
+ }
+ return lines.join('\n')
+}
+function pendingDraft(doc){
+ return doc&&[doc._sync?.outbox,doc._sync?.conflicts].some(v=>Object.keys(v||{}).length>0)
+}
+function enableCopy(content){
+ const modal=document.querySelector('#copy-sheet'),field=modal.querySelector('textarea'),toast=document.querySelector('#copy-message');
+ let timer,focusReturn;
+ const choose=()=>{field.focus();field.select();try{field.setSelectionRange(0,field.value.length)}catch{}};
+ const announce=msg=>{clearTimeout(timer);toast.textContent=msg;toast.hidden=false;timer=setTimeout(()=>{toast.hidden=true},2800)};
+ modal.querySelector('[data-select]').onclick=choose;
+ modal.querySelector('[data-close]').onclick=()=>modal.close();
+ modal.onclose=()=>{field.value='';focusReturn?.focus({preventScroll:true})};
+ for(const button of document.querySelectorAll('[data-copy]'))button.onclick=async()=>{
+  const blocks=content();
+  if(!blocks.length){announce('No answers available to copy yet.');return}
+  const text=plainReview(['Venture · Navy Pinstripe · ⭐[23]','Studio and flat lays · 18 December 2026',...blocks].join('\n\n'));
+  try{await navigator.clipboard.writeText(text);announce('Answers copied.')}
+  catch{
+   focusReturn=button;toast.hidden=true;field.value=text;
+   if(!modal.open)modal.showModal();
+   choose()
+  }
+ }
+}
+
 const blobs=new Map();
 async function blob(id){
  if(!Object.hasOwn(QC.assets,id))throw Error('Unknown photo');
@@ -317,7 +377,7 @@ function showNotes(){
  section.innerHTML=list.map(id=>'<li><a href="#'+id+'">'+id+' · '+esc(V[id].label)+'</a><span>'+esc(state.notes[id])+'</span></li>').join('')
 }
 function writeField(field,val){
- $('#copy-fallback').hidden=true;$('#status').textContent='';
+ $('#copy-message').hidden=true;
  sync.edit(field,val);url()
 }
 function drawSync({doc,text,help,warning}){
@@ -425,11 +485,7 @@ document.addEventListener('input',e=>{
  else if(['name','overall'].includes(e.target.id)){lastView='feedback';writeField(e.target.id,e.target.value)}
 });
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('.files').open){$('.files').open=false;$('.files summary').focus()}});
-$('#copy').onclick=async()=>{
- const t=['Venture · Navy Pinstripe',state.name,...ids.map(id=>id+': '+score(id)+' · '+V[id].engine+' · '+V[id].label+(state.notes[id]?' | '+state.notes[id]:'')),'Overall: '+state.overall].join('\n');
- try{await navigator.clipboard.writeText(t);$('#status').textContent='Answers copied.';$('#copy-fallback').hidden=true}
- catch{$('#copy-fallback').hidden=false;$('#copy-fallback').value=t;$('#copy-fallback').select();$('#status').textContent='Select and copy the answers below.'}
-};
+enableCopy(()=>[ballotText(state,pendingDraft(state)?'This device · unsynced changes':'Your review')]);
 $('#overall').value=state.overall;$('#name').value=state.name;
 if(['fronts','backs','set'].includes(seed.get('view')))mode=seed.get('view');
 render();
@@ -446,11 +502,34 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const label={K:'Keep',F:'Flag',X:'Kill','-':'—'};
 const item=id=>'<a href="'+jumpTo(id)+'">'+id+'</a><small>'+esc(data[id].engine)+' · '+esc(data[id].label)+'</small>';
 document.querySelector('#links').innerHTML=ids.map(id=>'<div><span>'+id+'</span><a href="'+viewFile(data[id].image)+'" target="_blank">'+esc(data[id].engine)+' · '+esc(data[id].label)+'</a></div>').join('');
+// Derive groups from the encrypted catalogue and the displayed saved votes only.
+function keptShots(row){
+ const chosen=new Set(ids.filter(id=>row.answers[row.ids.indexOf(id)]==='K'&&!row.notes[id]?.trim()));
+ if(!chosen.size)return '';
+ const pairs=QC.groups.flatMap(g=>[...g[3],...g[4]]).map(p=>p[1].split(' ')).filter(p=>p.length===2&&p.every(i=>chosen.has(i)));
+ const display=[...pairs.flat(),...[...chosen].filter(i=>!pairs.some(p=>p.includes(i)))];
+ const tile=id=>{
+  const x=data[id],file=x.image,txt=id+' · '+x.label;
+  return '<div class="kept-file"><a class="kept-img" href="'+viewFile(file)+'" target="_blank" rel="noopener"><img data-kept="'+file+'" alt="'+esc(txt)+'"></a><h3>'+esc(txt)+'</h3><p>'+esc(x.pair)+'</p><div><a href="'+viewFile(file)+'" target="_blank" rel="noopener">Full size</a>'+(x.master?'<a href="'+viewFile(x.master)+'" target="_blank" rel="noopener">Master</a>':'')+'</div></div>'
+ };
+ return '<section class="kept"><h3>Kept shots</h3><div class="kept-grid">'+display.map(tile).join('')+'</div></section>'
+}
+function previewKept(){
+ for(const image of document.querySelectorAll('[data-kept]'))blob(image.dataset.kept).then(src=>{if(image.isConnected)image.src=src}).catch(()=>{image.alt+=' · Tap for full size'})
+}
+let displayed=[],currentDraft=null,loadSeq=0;
+enableCopy(()=>[
+ ...displayed.map(row=>ballotText(row,'Saved review')),
+ ...(pendingDraft(currentDraft)?[ballotText(currentDraft,'This device · unsynced changes')]:[])
+]);
+
 async function load(){
+ const seq=++loadSeq;
  const out=document.querySelector('#out');
  try{
  const subs=(await read()).rows.sort((a,b)=>new Date(b.ts)-new Date(a.ts));
 
+ if(seq!==loadSeq)return;displayed=subs;
  if(!subs.length){out.innerHTML='<p>No shared answers yet. <a href="'+jumpTo('feedback')+'">Review photos</a></p>';return}
  let counts=Object.fromEntries(ids.map(id=>[id,{K:0,F:0,X:0}]));
  let people=subs.map(m=>{
@@ -461,14 +540,16 @@ async function load(){
  if(v==='K'||v==='F'||v==='X'){totals[v]++;counts[id][v]++}
  return '<tr><td>'+item(id)+'</td><td>'+esc(label[v]||'—')+'</td><td class="result-note">'+esc(note)+'</td></tr>'
  }).join('');
- return '<section class="person"><h2>'+esc(m.name)+'</h2><p class="muted">'+esc(new Date(m.ts).toLocaleString('en-GB'))+'</p><div class="tally"><span>'+totals.K+' Keep</span><span>'+totals.F+' Flag</span><span>'+totals.X+' Kill</span></div>'+(m.overall?'<p class="result-note">'+esc(m.overall)+'</p>':'')+'<table><thead><tr><th>Shot</th><th>Verdict</th><th>Notes</th></tr></thead><tbody>'+rows+'</tbody></table></section>'
+ return '<section class="person"><h2>'+esc(m.name)+'</h2><p class="muted">'+esc(new Date(m.ts).toLocaleString('en-GB'))+'</p><div class="tally"><span>'+totals.K+' Keep</span><span>'+totals.F+' Flag</span><span>'+totals.X+' Kill</span></div>'+keptShots(m)+(m.overall?'<p class="result-note">'+esc(m.overall)+'</p>':'')+'<table><thead><tr><th>Shot</th><th>Verdict</th><th>Notes</th></tr></thead><tbody>'+rows+'</tbody></table></section>'
  }).join('');
  out.innerHTML='<p class="muted">Submitted reviews</p>'+people+(subs.length>1?'<h2>Totals</h2><table><thead><tr><th>Shot</th><th>Keep</th><th>Flag</th><th>Kill</th></tr></thead><tbody>'+ids.map(id=>'<tr><td>'+item(id)+'</td><td>'+counts[id].K+'</td><td>'+counts[id].F+'</td><td>'+counts[id].X+'</td></tr>').join('')+'</tbody></table>':'')
- }catch{out.textContent='Could not load answers. Tap Refresh to retry.'}
+ previewKept();
+ }catch{if(seq!==loadSeq)return;displayed=[];out.textContent='Could not load answers. Tap Refresh to retry.'}
 }
 document.querySelector('#refresh').onclick=load;
 const sync=studioSync();
-sync.attach(({text,help,warning,phase})=>{
+sync.attach(({doc,text,help,warning,phase})=>{
+ currentDraft=doc;
  const panel=document.querySelector('#device');
  panel.hidden=!warning&&text!=='Saving…';
  if(!panel.hidden)panel.innerHTML=esc(help)+' <a href="'+jumpTo('feedback')+'">Your notes</a>';
